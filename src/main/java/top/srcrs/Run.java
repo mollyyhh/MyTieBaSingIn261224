@@ -13,6 +13,7 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 /**
  * 程序运行入口：登录 → 拉取关注列表 → 失败重试签到 → 推送结果。
@@ -27,11 +28,19 @@ public final class Run {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(Run.class);
 
-    /** 最大签到轮数 */
-    static final int MAX_ROUNDS = 5;
+    /** 最大签到轮数（实际轮数还会受总时间预算限制） */
+    static final int MAX_ROUNDS = 4;
     /** 两轮之间等待分钟数（防止风控）；最后一轮结束后不再等待 */
-    static final int ROUND_INTERVAL_MINUTES = 5;
+    static final int ROUND_INTERVAL_MINUTES = 2;
     static final long ROUND_INTERVAL_MILLIS = TimeUnit.MINUTES.toMillis(ROUND_INTERVAL_MINUTES);
+    /**
+     * 签到重试阶段的总时间预算（分钟）。GitHub Actions 的 job 上限设为 10 分钟，
+     * 预留启动、网络超时尾部、结果推送与收尾时间，确保程序能主动结束并汇报结果。
+     */
+    static final int RETRY_BUDGET_MINUTES = 7;
+    static final long RETRY_BUDGET_MILLIS = TimeUnit.MINUTES.toMillis(RETRY_BUDGET_MINUTES);
+    /** 开启下一轮前至少还要留出的时间：刷新 tbs 并发起至少一次请求 */
+    private static final long MIN_NEXT_ROUND_MILLIS = 10_000L;
 
     static final int EXIT_SUCCESS = 0;
     static final int EXIT_INCOMPLETE = 1;
@@ -51,6 +60,8 @@ public final class Run {
     private final Sleeper sleeper;
     private final int maxRounds;
     private final long retryIntervalMillis;
+    private final long retryBudgetMillis;
+    private final LongSupplier nanoClock;
 
     /** 待签到的原始贴吧名称（去重、保持接口返回顺序） */
     private final Set<String> pending = new LinkedHashSet<>();
@@ -63,12 +74,18 @@ public final class Run {
     private String tbs = "";
 
     public Run(TiebaApi api) {
-        this(api, millis -> TimeUnit.MILLISECONDS.sleep(millis), MAX_ROUNDS, ROUND_INTERVAL_MILLIS);
+        this(api, millis -> TimeUnit.MILLISECONDS.sleep(millis), MAX_ROUNDS, ROUND_INTERVAL_MILLIS,
+                RETRY_BUDGET_MILLIS, System::nanoTime);
     }
 
     Run(TiebaApi api, Sleeper sleeper, int maxRounds, long retryIntervalMillis) {
-        if (api == null || sleeper == null) {
-            throw new IllegalArgumentException("api 和 sleeper 不能为空");
+        this(api, sleeper, maxRounds, retryIntervalMillis, RETRY_BUDGET_MILLIS, System::nanoTime);
+    }
+
+    Run(TiebaApi api, Sleeper sleeper, int maxRounds, long retryIntervalMillis,
+        long retryBudgetMillis, LongSupplier nanoClock) {
+        if (api == null || sleeper == null || nanoClock == null) {
+            throw new IllegalArgumentException("api、sleeper 和 nanoClock 不能为空");
         }
         if (maxRounds < 1) {
             throw new IllegalArgumentException("maxRounds 必须大于 0");
@@ -76,10 +93,15 @@ public final class Run {
         if (retryIntervalMillis < 0) {
             throw new IllegalArgumentException("retryIntervalMillis 不能为负数");
         }
+        if (retryBudgetMillis < 0) {
+            throw new IllegalArgumentException("retryBudgetMillis 不能为负数");
+        }
         this.api = api;
         this.sleeper = sleeper;
         this.maxRounds = maxRounds;
         this.retryIntervalMillis = retryIntervalMillis;
+        this.retryBudgetMillis = retryBudgetMillis;
+        this.nanoClock = nanoClock;
     }
 
     /**
@@ -167,8 +189,10 @@ public final class Run {
     /**
      * 对所有待签到贴吧执行签到，失败项在后续轮次重试。
      * <p>
-     * 最多执行 {@code maxRounds} 轮；只在“仍有待签到项且还有下一轮”时才等待，
-     * 最后一轮结束后立即返回，不会白白消耗一个重试间隔。
+     * 最多执行 {@code maxRounds} 轮，并且整个重试阶段不超过 {@code retryBudgetMillis}。
+     * 只在“仍有待签到项、还有下一轮、且预算足够再等一个间隔并留出执行时间”时才等待；
+     * 最后一轮结束后立即返回，不会白白消耗一个重试间隔。预算耗尽时停止发起新请求，
+     * 直接汇总已有结果，由调用方照常推送通知，避免被 CI 的超时机制强制终止。
      *
      * @return 本次运行的签到统计
      */
@@ -178,18 +202,34 @@ public final class Run {
             return buildSummary();
         }
 
+        final long deadlineNanos = nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(retryBudgetMillis);
+        final long minNextRoundNanos = TimeUnit.MILLISECONDS.toNanos(retryIntervalMillis)
+                + TimeUnit.MILLISECONDS.toNanos(MIN_NEXT_ROUND_MILLIS);
+
         int round = 0;
         while (!pending.isEmpty() && round < maxRounds) {
-            if (round > 0 && !refreshTbs()) {
-                LOGGER.warn("刷新 tbs 失败，继续使用上一轮 tbs 尝试签到");
+            if (round > 0) {
+                if (nanoClock.getAsLong() >= deadlineNanos) {
+                    LOGGER.warn("已达到重试时间预算（{} 分钟），提前结束签到", retryBudgetMillis / 60_000L);
+                    break;
+                }
+                if (!refreshTbs()) {
+                    LOGGER.warn("刷新 tbs 失败，继续使用上一轮 tbs 尝试签到");
+                }
             }
             round++;
             LOGGER.info("-----第 {} 轮签到开始-----", round);
             LOGGER.info("还剩 {} 贴吧需要签到", pending.size());
 
-            signRound();
+            boolean attemptedAll = signRound(deadlineNanos);
 
             if (pending.isEmpty() || round >= maxRounds) {
+                break;
+            }
+            long remainingNanos = deadlineNanos - nanoClock.getAsLong();
+            if (!attemptedAll || remainingNanos < minNextRoundNanos) {
+                LOGGER.warn("已达到重试时间预算（{} 分钟）或剩余时间不足以再试一轮，停止重试；仍有 {} 个贴吧未成功",
+                        retryBudgetMillis / 60_000L, pending.size());
                 break;
             }
             if (!waitBeforeNextRound()) {
@@ -199,9 +239,18 @@ public final class Run {
         return buildSummary();
     }
 
-    private void signRound() {
+    /**
+     * 执行一轮签到。
+     *
+     * @return 本轮是否在所有待签到项上都发起了尝试；预算耗尽导致中途跳过剩余项时返回 {@code false}
+     */
+    private boolean signRound(long deadlineNanos) {
         Iterator<String> iterator = pending.iterator();
         while (iterator.hasNext()) {
+            if (nanoClock.getAsLong() >= deadlineNanos) {
+                LOGGER.warn("重试时间预算已用尽，本轮剩余 {} 个贴吧不再发起请求", pending.size());
+                return false;
+            }
             String forumName = iterator.next();
             try {
                 JSONObject response = api.sign(forumName, tbs);
@@ -226,6 +275,7 @@ public final class Run {
                 LOGGER.warn("{}: 签到异常（{}）", forumName, e.getClass().getSimpleName());
             }
         }
+        return true;
     }
 
     private boolean waitBeforeNextRound() {
