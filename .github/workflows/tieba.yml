@@ -20,7 +20,7 @@ jobs:
   TiebaSignIn:
     runs-on: ubuntu-latest
     # 最坏情况下 5 轮签到之间有 4 次等待（4 × 5 分钟），预留充足时间完成请求与推送
-    timeout-minutes: 35
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
