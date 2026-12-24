@@ -1,0 +1,64 @@
+name: Start
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    # 北京时间每天 05:17（UTC 21:17 前一天）
+    # 注：GitHub Actions 的 schedule.cron 一直是 UTC，不写 timezone 更保险
+    - cron: '17 21 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write         # 保活步骤需要 push
+
+concurrency:
+  group: tieba-sign-in
+  cancel-in-progress: false
+
+jobs:
+  TiebaSignIn:
+    runs-on: ubuntu-latest
+    # 最坏情况下 5 轮签到之间有 4 次等待（4 × 5 分钟），预留充足时间完成请求与推送
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0    # 保活步骤要 commit+push，需要完整历史
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'   # ⭐ 用 17 编译，产出 release=8 的兼容字节码
+          cache: maven
+
+      - name: Run sign-in
+        continue-on-error: true
+        env:
+          BDUSS: ${{ secrets.BDUSS }}
+          SCKEY: ${{ secrets.SCKEY }}
+        run: |
+          # 程序直接从环境变量读取凭据，避免密钥出现在命令行参数、进程列表或调试日志中
+          # 外层 timeout 略小于 job 超时，保证调度方能在超时前终止 Maven
+          timeout 1980 mvn -B -ntp compile exec:java
+
+      # ⭐ 只在 schedule / manual 时保活，避免 push 触发的无限循环
+      - name: Keep schedule alive
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # 如果今天的空 commit 已存在（重跑场景），跳过
+          TODAY=$(date -u +%F)
+          if git log --oneline -1 --grep="keep schedule alive ${TODAY}" | grep -q .; then
+            echo "今日已保活，跳过"
+            exit 0
+          fi
+
+          git commit --allow-empty -m "chore: keep schedule alive ${TODAY}"
+          git push origin HEAD
